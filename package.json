@@ -1,0 +1,1 @@
+{"name":"vigil-driver-monitor","private":true,"scripts":{"dev":"node preview.cjs"}}
