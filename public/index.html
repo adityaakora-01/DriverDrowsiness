@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vigil • Driver Drowsiness Detection</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:24px;text-align:center}
+  .wrap{position:relative;display:inline-block;max-width:100%}
+  video,canvas{width:640px;max-width:100%;border-radius:12px;transform:scaleX(-1)}
+  canvas{position:absolute;left:0;top:0}
+  button{padding:10px 20px;margin:12px 6px;border:0;border-radius:8px;font-size:16px;cursor:pointer}
+  #start{background:#238636;color:#fff} #stop{background:#da3633;color:#fff}
+  #status{font-size:28px;font-weight:700;margin:12px}
+  .ok{color:#3fb950}.warn{color:#f85149}
+  .stats{display:flex;justify-content:center;gap:24px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<h1>Vigil • Driver Drowsiness Detection</h1>
+<div id="status" class="ok">Idle</div>
+<div class="stats">
+  <div>EAR: <span id="ear">-</span></div>
+  <div>MAR: <span id="mar">-</span></div>
+  <div>Eyes closed: <span id="closed">0.0</span>s</div>
+  <div>Yawns: <span id="yawns">0</span></div>
+</div>
+<button id="start">Start detection</button>
+<button id="stop" disabled>Stop session</button><br>
+<div class="wrap">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const EAR_THRESHOLD = 0.21;   // below = eyes closed
+const CLOSED_SECONDS = 1.5;   // alarm after this long
+const MAR_THRESHOLD = 0.6;    // above = mouth open wide
+const YAWN_SECONDS = 1.2;
+
+// MediaPipe landmark indices
+const L_EYE = [362,385,387,263,373,380];
+const R_EYE = [33,160,158,133,153,144];
+const MOUTH = [13,14,78,308]; // top, bottom, left, right
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("overlay"), ctx = canvas.getContext("2d");
+let landmarker, stream, running = false, lastTs = -1;
+let closedStart = null, yawnStart = null, yawnCounted = false, yawns = 0;
+let audioCtx, alarmOsc;
+
+const dist = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+const ear = (p, i) =>
+  (dist(p[i[1]],p[i[5]]) + dist(p[i[2]],p[i[4]])) / (2*dist(p[i[0]],p[i[3]]));
+const mar = p => dist(p[MOUTH[0]],p[MOUTH[1]]) / dist(p[MOUTH[2]],p[MOUTH[3]]);
+
+async function init(){
+  const fileset = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker = await FaceLandmarker.createFromOptions(fileset, {
+    baseOptions:{
+      modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+      delegate:"GPU"
+    },
+    runningMode:"VIDEO", numFaces:1
+  });
+}
+
+function startAlarm(){
+  if(alarmOsc) return;
+  audioCtx = audioCtx || new AudioContext();
+  alarmOsc = audioCtx.createOscillator();
+  alarmOsc.type = "square"; alarmOsc.frequency.value = 880;
+  const g = audioCtx.createGain(); g.gain.value = 0.15;
+  alarmOsc.connect(g).connect(audioCtx.destination);
+  alarmOsc.start();
+}
+function stopAlarm(){ if(alarmOsc){ alarmOsc.stop(); alarmOsc=null; } }
+
+function setStatus(text, bad){
+  const s = $("status"); s.textContent = text; s.className = bad ? "warn" : "ok";
+}
+
+function loop(){
+  if(!running) return;
+  if(video.currentTime !== lastTs){
+    lastTs = video.currentTime;
+    const res = landmarker.detectForVideo(video, performance.now());
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    if(res.faceLandmarks.length){
+      const p = res.faceLandmarks[0];
+      const e = (ear(p,L_EYE)+ear(p,R_EYE))/2, m = mar(p);
+      $("ear").textContent = e.toFixed(2); $("mar").textContent = m.toFixed(2);
+      const now = performance.now();
+
+      // Eye closure
+      if(e < EAR_THRESHOLD){ closedStart ??= now; } else { closedStart = null; }
+      const closedFor = closedStart ? (now-closedStart)/1000 : 0;
+      $("closed").textContent = closedFor.toFixed(1);
+
+      // Yawn
+      if(m > MAR_THRESHOLD){
+        yawnStart ??= now;
+        if(!yawnCounted && (now-yawnStart)/1000 > YAWN_SECONDS){ yawns++; yawnCounted = true; $("yawns").textContent = yawns; }
+      } else { yawnStart = null; yawnCounted = false; }
+
+      if(closedFor > CLOSED_SECONDS){ setStatus("DROWSY! WAKE UP", true); startAlarm(); }
+      else if(yawnCounted){ setStatus("Yawning detected", true); stopAlarm(); }
+      else { setStatus("Alert", false); stopAlarm(); }
+
+      // Draw eye and mouth points
+      ctx.fillStyle = "#3fb950";
+      [...L_EYE,...R_EYE,...MOUTH].forEach(i=>{
+        ctx.beginPath(); ctx.arc(p[i].x*canvas.width, p[i].y*canvas.height, 2.5, 0, 7); ctx.fill();
+      });
+    } else {
+      setStatus("No face detected", true); stopAlarm(); closedStart = null;
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+$("start").onclick = async () => {
+  $("start").disabled = true; setStatus("Loading model...", false);
+  try{
+    if(!landmarker) await init();
+    stream = await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:"user"}});
+    video.srcObject = stream; await video.play();
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    audioCtx = audioCtx || new AudioContext(); audioCtx.resume();
+    running = true; $("stop").disabled = false; setStatus("Alert", false); loop();
+  }catch(err){
+    setStatus("Camera/model error: "+err.message, true); $("start").disabled = false;
+  }
+};
+$("stop").onclick = () => {
+  running = false; stopAlarm();
+  stream?.getTracks().forEach(t=>t.stop());
+  $("start").disabled = false; $("stop").disabled = true; setStatus("Idle", false);
+};
+</script>
+</body>
+</html>
